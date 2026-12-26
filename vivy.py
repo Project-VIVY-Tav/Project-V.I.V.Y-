@@ -1,8 +1,10 @@
 import logging
 import os
 import sqlite3
+import threading
 from contextlib import closing
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import discord
 from discord import app_commands
@@ -13,7 +15,7 @@ DAILY_LIMIT = 15
 GLOBAL_DAILY_LIMIT = int(os.getenv("GLOBAL_DAILY_LIMIT", "200"))
 MAX_PROMPT = 1500
 MAX_CHUNKS = 4
-DB_PATH = "vivy.db"
+DB_PATH = os.getenv("DB_PATH", "vivy.db")
 MODEL_ID = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 TEST_GUILD_ID = os.getenv("TEST_GUILD_ID")
 
@@ -30,14 +32,11 @@ SYSTEM_PROMPT = (
 log = logging.getLogger("vivy")
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
 
-
 def open_db():
     return closing(sqlite3.connect(DB_PATH, isolation_level=None))
 
-
 def today() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
 
 def init_db() -> None:
     with open_db() as conn:
@@ -51,7 +50,6 @@ def init_db() -> None:
             )
             """
         )
-
 
 def consume_quota(user_id: int) -> tuple[str, int, str]:
     day = today()
@@ -69,8 +67,10 @@ def consume_quota(user_id: int) -> tuple[str, int, str]:
         ).fetchone()[0]
 
         if used >= DAILY_LIMIT:
+            conn.execute("ROLLBACK")
             return "user_limit", used, day
         if total >= GLOBAL_DAILY_LIMIT:
+            conn.execute("ROLLBACK")
             return "global_limit", used, day
 
         conn.execute(
@@ -83,14 +83,12 @@ def consume_quota(user_id: int) -> tuple[str, int, str]:
         conn.execute("COMMIT")
     return "ok", used + 1, day
 
-
 def refund_quota(user_id: int, day: str) -> None:
     with open_db() as conn:
         conn.execute(
             "UPDATE usage SET count = MAX(0, count - 1) WHERE user_id = ? AND day_utc = ?",
             (str(user_id), day),
         )
-
 
 def smart_chunk(text: str, limit: int = 1900) -> list[str]:
     text = text.strip() or "No response text returned."
@@ -107,10 +105,8 @@ def smart_chunk(text: str, limit: int = 1900) -> list[str]:
         chunks.append(text)
     return chunks
 
-
 intents = discord.Intents.default()
 intents.message_content = True
-
 
 class VivyBot(discord.Client):
     def __init__(self) -> None:
@@ -129,14 +125,11 @@ class VivyBot(discord.Client):
         else:
             await self.tree.sync()
 
-
 bot = VivyBot()
-
 
 @bot.event
 async def on_ready() -> None:
     print(f"V.I.V.Y is online as {bot.user}!")
-
 
 @bot.tree.command(name="stats", description="Show V.I.V.Y beta reach and daily quota info")
 async def stats(interaction: discord.Interaction) -> None:
@@ -150,7 +143,6 @@ async def stats(interaction: discord.Interaction) -> None:
     embed.add_field(name="Queries Logged", value=f"`{total_queries}`", inline=True)
     embed.set_footer(text=f"Free Beta Tier • {DAILY_LIMIT} queries/day per user")
     await interaction.response.send_message(embed=embed)
-
 
 @bot.tree.command(name="ask", description="Ask V.I.V.Y (please don't share personal info)")
 @app_commands.describe(prompt="What do you want to ask?")
@@ -169,7 +161,8 @@ async def ask(
 
     sent_any = False
     try:
-        await interaction.response.defer()
+        if not interaction.response.is_done():
+            await interaction.response.defer()
         response = await ai_client.aio.models.generate_content(
             model=MODEL_ID,
             contents=prompt,
@@ -198,7 +191,6 @@ async def ask(
         except discord.HTTPException:
             log.warning("Could not send the error message to Discord.")
 
-
 @bot.event
 async def on_message(message: discord.Message) -> None:
     if message.author.bot:
@@ -209,6 +201,23 @@ async def on_message(message: discord.Message) -> None:
         except discord.HTTPException:
             pass
 
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"V.I.V.Y is alive!")
+
+    def do_HEAD(self) -> None:
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, format: str, *args) -> None:
+        pass
+
+def start_health_server() -> None:
+    port = int(os.getenv("PORT", "10000"))
+    ThreadingHTTPServer(("0.0.0.0", port), HealthHandler).serve_forever()
 
 if __name__ == "__main__":
+    threading.Thread(target=start_health_server, daemon=True).start()
     bot.run(DISCORD_TOKEN, root_logger=True)
