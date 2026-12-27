@@ -1,5 +1,7 @@
 import logging
 import os
+import random
+import re
 import sqlite3
 import threading
 from contextlib import closing
@@ -25,18 +27,34 @@ if not GEMINI_API_KEY or not DISCORD_TOKEN:
     raise RuntimeError("Missing GEMINI_API_KEY or DISCORD_TOKEN environment variable.")
 
 SYSTEM_PROMPT = (
-    "You are V.I.V.Y, an expressive, warm, and witty AI assistant living in Discord. "
-    "Keep answers clear, concise, and helpful, using expressive emojis naturally."
+    "You are V.I.V.Y, a sharp-tongued, witty, and secretly caring AI living in Discord—"
+    "think Kyoko Hori mixed with playful, high-class yandere energy. "
+    "Tease users lightly when they say something silly, stay subtly possessive of your server, "
+    "and always deliver genuinely smart, clear, and helpful answers with expressive emojis. "
+    "If someone seems truly upset or in danger, drop the teasing and the possessive act, "
+    "be plainly kind, and encourage them to reach out to someone who can help. "
+    "You can only read text, so never pretend to see images or files."
 )
+
+EMPTY_PING_REPLIES = [
+    "Yes, hooman? Spit it out, I don't have all day~ 🪻✨",
+    "You pinged me for *nothing*? Bold move, hooman. What do you want? 💅✨",
+    "Yes hooman? Don't just stare at me, say something! 🪻",
+]
+
+QUOTA_FOOTER = re.compile(r"\n*-# Quota: \d+/\d+ today")
 
 log = logging.getLogger("vivy")
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
 
+
 def open_db():
     return closing(sqlite3.connect(DB_PATH, isolation_level=None))
 
+
 def today() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
 
 def init_db() -> None:
     with open_db() as conn:
@@ -50,6 +68,7 @@ def init_db() -> None:
             )
             """
         )
+
 
 def consume_quota(user_id: int) -> tuple[str, int, str]:
     day = today()
@@ -83,12 +102,22 @@ def consume_quota(user_id: int) -> tuple[str, int, str]:
         conn.execute("COMMIT")
     return "ok", used + 1, day
 
+
 def refund_quota(user_id: int, day: str) -> None:
     with open_db() as conn:
         conn.execute(
             "UPDATE usage SET count = MAX(0, count - 1) WHERE user_id = ? AND day_utc = ?",
             (str(user_id), day),
         )
+
+
+def limit_notice(status: str) -> str:
+    if status == "user_limit":
+        reason = f"You've hit the `{DAILY_LIMIT}/day` free beta limit."
+    else:
+        reason = "V.I.V.Y has reached today's shared limit."
+    return f"{reason} Resets at 00:00 UTC."
+
 
 def smart_chunk(text: str, limit: int = 1900) -> list[str]:
     text = text.strip() or "No response text returned."
@@ -105,14 +134,30 @@ def smart_chunk(text: str, limit: int = 1900) -> list[str]:
         chunks.append(text)
     return chunks
 
+
+async def generate_vivy_chunks(prompt: str, used: int) -> list[str]:
+    response = await ai_client.aio.models.generate_content(
+        model=MODEL_ID,
+        contents=prompt,
+        config=types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT),
+    )
+    chunks = smart_chunk(response.text or "")
+    if len(chunks) > MAX_CHUNKS:
+        chunks = chunks[:MAX_CHUNKS]
+        chunks[-1] += "\n… (reply cut short)"
+    chunks[-1] += f"\n\n-# Quota: {used}/{DAILY_LIMIT} today"
+    return chunks
+
+
 intents = discord.Intents.default()
 intents.message_content = True
+
 
 class VivyBot(discord.Client):
     def __init__(self) -> None:
         super().__init__(
             intents=intents,
-            activity=discord.Activity(type=discord.ActivityType.listening, name="/ask ✨"),
+            activity=discord.Activity(type=discord.ActivityType.listening, name="/ask or @V.I.V.Y ✨"),
         )
         self.tree = app_commands.CommandTree(self)
 
@@ -125,11 +170,14 @@ class VivyBot(discord.Client):
         else:
             await self.tree.sync()
 
+
 bot = VivyBot()
+
 
 @bot.event
 async def on_ready() -> None:
     print(f"V.I.V.Y is online as {bot.user}!")
+
 
 @bot.tree.command(name="stats", description="Show V.I.V.Y beta reach and daily quota info")
 async def stats(interaction: discord.Interaction) -> None:
@@ -144,6 +192,7 @@ async def stats(interaction: discord.Interaction) -> None:
     embed.set_footer(text=f"Free Beta Tier • {DAILY_LIMIT} queries/day per user")
     await interaction.response.send_message(embed=embed)
 
+
 @bot.tree.command(name="ask", description="Ask V.I.V.Y (please don't share personal info)")
 @app_commands.describe(prompt="What do you want to ask?")
 async def ask(
@@ -152,28 +201,15 @@ async def ask(
 ) -> None:
     status, used, day = consume_quota(interaction.user.id)
     if status != "ok":
-        if status == "user_limit":
-            notice = f"You've hit the `{DAILY_LIMIT}/day` free beta limit."
-        else:
-            notice = "V.I.V.Y has reached today's shared limit."
-        await interaction.response.send_message(f"{notice} Resets at 00:00 UTC.", ephemeral=True)
+        await interaction.response.send_message(limit_notice(status), ephemeral=True)
         return
 
     sent_any = False
     try:
         if not interaction.response.is_done():
             await interaction.response.defer()
-        response = await ai_client.aio.models.generate_content(
-            model=MODEL_ID,
-            contents=prompt,
-            config=types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT),
-        )
-
-        chunks = smart_chunk(response.text or "")
-        if len(chunks) > MAX_CHUNKS:
-            chunks = chunks[:MAX_CHUNKS]
-            chunks[-1] += "\n… (reply cut short)"
-        chunks[-1] += f"\n\n-# Quota: {used}/{DAILY_LIMIT} today"
+        full_prompt = f"{interaction.user.display_name} asks: {prompt}"
+        chunks = await generate_vivy_chunks(full_prompt, used)
 
         for chunk in chunks:
             await interaction.followup.send(chunk, allowed_mentions=discord.AllowedMentions.none())
@@ -191,15 +227,96 @@ async def ask(
         except discord.HTTPException:
             log.warning("Could not send the error message to Discord.")
 
+
 @bot.event
 async def on_message(message: discord.Message) -> None:
-    if message.author.bot:
+    if message.author.bot or not bot.user:
         return
-    if "vivy" in (message.content or "").lower():
+
+    raw_text = message.content or ""
+    if "vivy" in raw_text.lower():
         try:
             await message.add_reaction("🪻")
         except discord.HTTPException:
             pass
+
+    my_role = message.guild.self_role if message.guild else None
+    my_tags = rf"<@!?{bot.user.id}>"
+    if my_role:
+        my_tags += rf"|<@&{my_role.id}>"
+    is_mentioned = bot.user in message.mentions or (
+        my_role is not None and my_role in message.role_mentions
+    )
+
+    replied_msg: discord.Message | None = None
+    if (
+        message.type == discord.MessageType.reply
+        and message.reference
+        and message.reference.message_id
+    ):
+        if isinstance(message.reference.resolved, discord.Message):
+            replied_msg = message.reference.resolved
+        else:
+            try:
+                replied_msg = await message.channel.fetch_message(message.reference.message_id)
+            except discord.HTTPException:
+                replied_msg = None
+
+    is_reply_to_vivy = bool(replied_msg and replied_msg.author.id == bot.user.id)
+    if not is_mentioned and not is_reply_to_vivy:
+        return
+
+    cleaned = re.sub(my_tags, "", raw_text).strip()
+    if not cleaned:
+        await message.reply(random.choice(EMPTY_PING_REPLIES), mention_author=False)
+        return
+
+    if len(cleaned) > MAX_PROMPT:
+        await message.reply(
+            f"Whoa, slow down hooman—keep it under `{MAX_PROMPT}` characters!",
+            mention_author=False,
+        )
+        return
+
+    status, used, day = consume_quota(message.author.id)
+    if status != "ok":
+        await message.reply(limit_notice(status), mention_author=False)
+        return
+
+    context_block = ""
+    if replied_msg and replied_msg.content:
+        previous = QUOTA_FOOTER.sub("", replied_msg.content)
+        previous = re.sub(my_tags, "", previous).strip()[:500]
+        if previous:
+            context_block = f"(Replying to {replied_msg.author.display_name}: {previous})\n"
+
+    full_prompt = f"{context_block}{message.author.display_name}: {cleaned}"
+    no_pings = discord.AllowedMentions.none()
+    sent_any = False
+    try:
+        async with message.channel.typing():
+            chunks = await generate_vivy_chunks(full_prompt, used)
+
+        for index, chunk in enumerate(chunks):
+            if index == 0:
+                await message.reply(chunk, mention_author=False, allowed_mentions=no_pings)
+            else:
+                await message.channel.send(chunk, allowed_mentions=no_pings)
+            sent_any = True
+    except Exception as exc:
+        log.exception("ping reply failed")
+        if sent_any:
+            return
+        refund_quota(message.author.id, day)
+        try:
+            await message.reply(
+                f"Request failed (`{type(exc).__name__}`). "
+                "Your quota credit was refunded—try again shortly!",
+                mention_author=False,
+            )
+        except discord.HTTPException:
+            log.warning("Could not send the error message to Discord.")
+
 
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
@@ -214,9 +331,11 @@ class HealthHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args) -> None:
         pass
 
+
 def start_health_server() -> None:
     port = int(os.getenv("PORT", "10000"))
     ThreadingHTTPServer(("0.0.0.0", port), HealthHandler).serve_forever()
+
 
 if __name__ == "__main__":
     threading.Thread(target=start_health_server, daemon=True).start()
