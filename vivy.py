@@ -4,6 +4,7 @@ import random
 import re
 import sqlite3
 import threading
+import time
 from contextlib import closing
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -339,4 +340,10 @@ def start_health_server() -> None:
 
 if __name__ == "__main__":
     threading.Thread(target=start_health_server, daemon=True).start()
-    bot.run(DISCORD_TOKEN, root_logger=True)
+    try:
+        bot.run(DISCORD_TOKEN, root_logger=True)
+    except discord.HTTPException as error:
+        if error.status == 429:
+            log.error("Discord blocked the login. Waiting 1 hour before the next try.")
+            time.sleep(3600)
+        raise
