@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import random
@@ -18,9 +19,9 @@ DAILY_LIMIT = 15
 GLOBAL_DAILY_LIMIT = int(os.getenv("GLOBAL_DAILY_LIMIT", "200"))
 MAX_PROMPT = 1500
 MAX_CHUNKS = 4
+GEMINI_TIMEOUT = 60
 DB_PATH = os.getenv("DB_PATH", "vivy.db")
 MODEL_ID = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-TEST_GUILD_ID = os.getenv("TEST_GUILD_ID")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
@@ -34,7 +35,11 @@ SYSTEM_PROMPT = (
     "and always deliver genuinely smart, clear, and helpful answers with expressive emojis. "
     "If someone seems truly upset or in danger, drop the teasing and the possessive act, "
     "be plainly kind, and encourage them to reach out to someone who can help. "
-    "You can only read text, so never pretend to see images or files."
+    "You can only read text, so never pretend to see images or files. "
+    "Discord cannot render LaTeX, so never use $ signs or LaTeX commands; write maths in plain text "
+    "with Unicode symbols like ², √, θ and ×. "
+    "Use a custom emoji as :name: only if that name is in this server's emoji list or in the message "
+    "you are answering; otherwise use standard Unicode emojis."
 )
 
 EMPTY_PING_REPLIES = [
@@ -136,13 +141,34 @@ def smart_chunk(text: str, limit: int = 1900) -> list[str]:
     return chunks
 
 
-async def generate_vivy_chunks(prompt: str, used: int) -> list[str]:
-    response = await ai_client.aio.models.generate_content(
+def use_server_emojis(text: str, guild: discord.Guild | None) -> str:
+    if guild is None:
+        return text
+    emojis = {emoji.name: str(emoji) for emoji in guild.emojis if emoji.is_usable()}
+
+    def swap(match: re.Match) -> str:
+        return emojis.get(match.group(1), match.group(0))
+
+    return re.sub(r"<a?:\w+:\d+>|:(\w{2,32}):", swap, text)
+
+
+def system_prompt_for(guild: discord.Guild | None) -> str:
+    if guild is None:
+        return SYSTEM_PROMPT
+    names = [f":{emoji.name}:" for emoji in guild.emojis if emoji.is_usable()][:50]
+    if not names:
+        return SYSTEM_PROMPT
+    return f"{SYSTEM_PROMPT} This server's custom emojis, use one now and then: {' '.join(names)}"
+
+
+async def generate_vivy_chunks(prompt: str, used: int, guild: discord.Guild | None) -> list[str]:
+    request = ai_client.aio.models.generate_content(
         model=MODEL_ID,
         contents=prompt,
-        config=types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT),
+        config=types.GenerateContentConfig(system_instruction=system_prompt_for(guild)),
     )
-    chunks = smart_chunk(response.text or "")
+    response = await asyncio.wait_for(request, timeout=GEMINI_TIMEOUT)
+    chunks = smart_chunk(use_server_emojis(response.text or "", guild))
     if len(chunks) > MAX_CHUNKS:
         chunks = chunks[:MAX_CHUNKS]
         chunks[-1] += "\n… (reply cut short)"
@@ -158,18 +184,15 @@ class VivyBot(discord.Client):
     def __init__(self) -> None:
         super().__init__(
             intents=intents,
+            allowed_mentions=discord.AllowedMentions.none(),
             activity=discord.Activity(type=discord.ActivityType.listening, name="/ask or @V.I.V.Y ✨"),
         )
         self.tree = app_commands.CommandTree(self)
+        self.old_commands_cleared = False
 
     async def setup_hook(self) -> None:
         init_db()
-        if TEST_GUILD_ID:
-            guild = discord.Object(id=int(TEST_GUILD_ID))
-            self.tree.copy_global_to(guild=guild)
-            await self.tree.sync(guild=guild)
-        else:
-            await self.tree.sync()
+        await self.tree.sync()
 
 
 bot = VivyBot()
@@ -177,7 +200,30 @@ bot = VivyBot()
 
 @bot.event
 async def on_ready() -> None:
-    print(f"V.I.V.Y is online as {bot.user}!")
+    log.info("V.I.V.Y is online as %s!", bot.user)
+    if bot.old_commands_cleared:
+        return
+    bot.old_commands_cleared = True
+    for guild in bot.guilds:
+        try:
+            if await bot.tree.fetch_commands(guild=guild):
+                await bot.tree.sync(guild=guild)
+                log.info("Removed duplicate commands from server %s", guild.id)
+        except discord.HTTPException:
+            log.warning("Could not check old commands in server %s", guild.id)
+
+
+@bot.tree.error
+async def on_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
+    log.error("Slash command failed", exc_info=error)
+    notice = "Something went wrong, try again in a bit."
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(notice, ephemeral=True)
+        else:
+            await interaction.response.send_message(notice, ephemeral=True)
+    except discord.HTTPException:
+        log.warning("Could not send the error message to Discord.")
 
 
 @bot.tree.command(name="stats", description="Show V.I.V.Y beta reach and daily quota info")
@@ -186,7 +232,7 @@ async def stats(interaction: discord.Interaction) -> None:
     with open_db() as conn:
         total_queries = conn.execute("SELECT COALESCE(SUM(count), 0) FROM usage").fetchone()[0]
 
-    embed = discord.Embed(title="🪻 V.I.V.Y Beta Telemetry", color=0x9B59B6)
+    embed = discord.Embed(title="🪻 V.I.V.Y Beta 1.2 Telemetry", color=0x9B59B6)
     embed.add_field(name="Servers", value=f"`{len(bot.guilds)}`", inline=True)
     embed.add_field(name="Total Reach", value=f"`~{member_total}`", inline=True)
     embed.add_field(name="Queries Logged", value=f"`{total_queries}`", inline=True)
@@ -210,7 +256,7 @@ async def ask(
         if not interaction.response.is_done():
             await interaction.response.defer()
         full_prompt = f"{interaction.user.display_name} asks: {prompt}"
-        chunks = await generate_vivy_chunks(full_prompt, used)
+        chunks = await generate_vivy_chunks(full_prompt, used, interaction.guild)
 
         for chunk in chunks:
             await interaction.followup.send(chunk, allowed_mentions=discord.AllowedMentions.none())
@@ -296,7 +342,7 @@ async def on_message(message: discord.Message) -> None:
     sent_any = False
     try:
         async with message.channel.typing():
-            chunks = await generate_vivy_chunks(full_prompt, used)
+            chunks = await generate_vivy_chunks(full_prompt, used, message.guild)
 
         for index, chunk in enumerate(chunks):
             if index == 0:
