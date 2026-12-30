@@ -158,7 +158,10 @@ def system_prompt_for(guild: discord.Guild | None) -> str:
     names = [f":{emoji.name}:" for emoji in guild.emojis if emoji.is_usable()][:50]
     if not names:
         return SYSTEM_PROMPT
-    return f"{SYSTEM_PROMPT} This server's custom emojis, use one now and then: {' '.join(names)}"
+    return (
+        f"{SYSTEM_PROMPT} Keep using your usual emojis like 💅 🙄 ✨, and add at most one "
+        f"of this server's custom emojis now and then: {' '.join(names)}"
+    )
 
 
 async def generate_vivy_chunks(prompt: str, used: int, guild: discord.Guild | None) -> list[str]:
